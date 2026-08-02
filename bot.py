@@ -82,6 +82,13 @@ dbx = dropbox.Dropbox(
 )
 
 
+ACCENT_MAP = {"a": "[aá]", "e": "[eé]", "i": "[ií]", "o": "[oó]", "u": "[uúü]"}
+
+
+def patron_sin_acentos(palabra: str) -> str:
+    return "".join(ACCENT_MAP.get(c, re.escape(c)) for c in palabra)
+
+
 def quitar_acentos(s: str) -> str:
     return "".join(
         c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn"
@@ -173,20 +180,31 @@ def detectar_rubro(text_low_sin_acentos: str) -> str | None:
     return None
 
 
+def parse_monto(s: str) -> float:
+    """Interpreta '50.000' (miles) o '2479054,80' (decimales) correctamente."""
+    partes = re.split(r"[.,]", s)
+    if len(partes) == 1:
+        return float(partes[0])
+    ultima = partes[-1]
+    if len(ultima) in (1, 2):
+        entero = "".join(partes[:-1])
+        return float(f"{entero}.{ultima}")
+    return float("".join(partes))
+
+
 def parse_message(text: str) -> dict | None:
     text_low = text.lower()
     text_low_sa = quitar_acentos(text_low)
 
-    m = re.search(r"\$?\s*(\d{1,3}(?:[.,]\d{3})+|\d+)", text)
+    m = re.search(r"\$?\s*(\d+(?:[.,]\d{3})*(?:[.,]\d{1,2})?)", text)
     if not m:
         return None
-    monto_str = m.group(1).replace(".", "").replace(",", "")
     try:
-        monto = float(monto_str)
+        monto = parse_monto(m.group(1))
     except ValueError:
         return None
 
-    is_ingreso = any(w in text_low for w in INGRESO_WORDS)
+    is_ingreso = any(w in text_low_sa for w in INGRESO_WORDS)
     rubro = detectar_rubro(text_low_sa) if not is_ingreso else None
 
     medio = "Transferencia"
@@ -202,7 +220,7 @@ def parse_message(text: str) -> dict | None:
         palabras_a_sacar.append(medio_encontrado)
     motivo = text.replace(m.group(0), "")
     for palabra in palabras_a_sacar:
-        motivo = re.sub(rf"\b{re.escape(palabra)}\b", "", motivo, flags=re.IGNORECASE)
+        motivo = re.sub(rf"\b{patron_sin_acentos(palabra)}\b", "", motivo, flags=re.IGNORECASE)
     motivo = re.sub(r"\s+", " ", motivo).strip(" ,.-")
     if not motivo:
         motivo = "Sin descripción"
