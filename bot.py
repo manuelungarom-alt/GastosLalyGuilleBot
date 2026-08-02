@@ -315,6 +315,22 @@ async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await start(update, context)
 
 
+def calcular_gasto_persona_mes(wb, sheet_name, nombre_persona: str) -> float:
+    if sheet_name not in wb.sheetnames:
+        return 0.0
+    ws = wb[sheet_name]
+    total = 0.0
+    r = DETAIL_START_ROW
+    while ws.cell(row=r, column=1).value not in (None, ""):
+        tipo = ws.cell(row=r, column=2).value
+        persona = ws.cell(row=r, column=7).value
+        monto = ws.cell(row=r, column=4).value or 0
+        if tipo == "Egreso" and persona == nombre_persona:
+            total += monto
+        r += 1
+    return total
+
+
 async def total_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     texto_comando = update.message.text.split()[0][1:]  # sin la barra "/"
     sheet_name = mes_sheet_name(datetime.now())
@@ -345,7 +361,18 @@ async def total_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             encontrado = rubro
             break
     if not encontrado:
-        await update.message.reply_text(f"No encontré el rubro '{sufijo}'.")
+        persona_encontrada = None
+        for persona in ALL_NAMES:
+            if quitar_acentos(persona.lower()) == sufijo_norm:
+                persona_encontrada = persona
+                break
+        if persona_encontrada:
+            gasto = calcular_gasto_persona_mes(wb, sheet_name, persona_encontrada)
+            await update.message.reply_text(
+                f"{persona_encontrada} gastó {fmt(gasto)} en {sheet_name}"
+            )
+            return
+        await update.message.reply_text(f"No encontré el rubro ni la persona '{sufijo}'.")
         return
     await update.message.reply_text(f"{encontrado} ({sheet_name}): {fmt(t['rubros'][encontrado])}")
 
