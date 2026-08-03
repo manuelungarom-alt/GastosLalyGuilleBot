@@ -73,7 +73,8 @@ MESES_ES = {
 }
 
 # Estados de la conversacion de credito
-TARJETA, BANCO, CUOTAS, MES = range(4)
+TARJETA, BANCO, CUOTAS, MES, RUBRO_SELECT, MEDIO_SELECT = range(6)
+MEDIOS_BOTONES = ["Efectivo", "Débito", "Transferencia", "Crédito"]
 
 dbx = dropbox.Dropbox(
     oauth2_refresh_token=DROPBOX_REFRESH_TOKEN,
@@ -136,6 +137,31 @@ def first_empty_row(ws, start, col=1) -> int:
 
 def fmt(n: float) -> str:
     return f"${n:,.0f}".replace(",", ".")
+
+
+MESES_ES = {
+    "enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5, "junio": 6,
+    "julio": 7, "agosto": 8, "septiembre": 9, "setiembre": 9, "octubre": 10,
+    "noviembre": 11, "diciembre": 12,
+}
+
+
+def parse_nombre_mes(texto: str) -> str | None:
+    """Convierte 'agosto' o 'agosto2026' en 'YYYY-MM'."""
+    texto_sa = quitar_acentos(texto.strip().lower())
+    m = re.match(r"([a-z]+)\s*(\d{4})?", texto_sa)
+    if not m:
+        return None
+    nombre_mes, anio_str = m.group(1), m.group(2)
+    mes_num = MESES_ES.get(nombre_mes)
+    if not mes_num:
+        return None
+    if anio_str:
+        anio = int(anio_str)
+    else:
+        hoy = datetime.now()
+        anio = hoy.year if mes_num >= hoy.month else hoy.year + 1
+    return f"{anio:04d}-{mes_num:02d}"
 
 
 def mes_sheet_name(dt: datetime) -> str:
@@ -230,6 +256,7 @@ def parse_message(text: str) -> dict | None:
         "rubro": rubro,
         "is_ingreso": is_ingreso,
         "medio": medio,
+        "medio_detectado": medio_encontrado is not None,
         "motivo": motivo,
     }
 
@@ -355,6 +382,22 @@ async def total_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     sufijo_norm = quitar_acentos(sufijo.lower())
+
+    mes_pedido = parse_nombre_mes(sufijo)
+    if mes_pedido:
+        tm = calcular_totales_mes(wb, mes_pedido)
+        if tm is None:
+            await update.message.reply_text(f"Todavía no hay una hoja armada para {mes_pedido}.")
+            return
+        msg = (
+            f"📊 *{mes_pedido}*\n"
+            f"Ingresos: {fmt(tm['ingresos'])}\n"
+            f"Total gastado: {fmt(tm['egresos'])}\n"
+            f"Balance: {fmt(tm['balance'])}\n"
+        )
+        await update.message.reply_text(msg, parse_mode="Markdown")
+        return
+
     encontrado = None
     for rubro in RUBROS:
         if quitar_acentos(rubro.lower()).replace(" ", "") == sufijo_norm.replace(" ", ""):
@@ -396,19 +439,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return ConversationHandler.END
 
-    if parsed["medio"] == "Crédito" and not parsed["is_ingreso"]:
-        context.user_data["pendiente"] = {
-            "nombre": nombre,
-            "monto": parsed["monto"],
-            "rubro": parsed["rubro"] or RUBRO_DEFAULT,
-            "motivo": parsed["motivo"],
-        }
-        buttons = [[InlineKeyboardButton(t, callback_data=f"tarjeta:{t}")] for t in TARJETAS]
-        await update.message.reply_text(
-            "¿Qué tarjeta usaste?", reply_markup=InlineKeyboardMarkup(buttons)
-        )
-        return TARJETA
-
     if parsed["is_ingreso"]:
         wb = download_excel()
         sheet_name = mes_sheet_name(datetime.now())
@@ -423,21 +453,102 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Listo ✅ Ingreso de {fmt(parsed['monto'])} anotado")
         return ConversationHandler.END
 
+    # --- Egreso: guardamos lo que ya sabemos y preguntamos lo que falte ---
+    context.user_data["pendiente"] = {
+        "nombre": nombre,
+        "monto": parsed["monto"],
+        "rubro": parsed["rubro"],
+        "motivo": parsed["motivo"],
+        "medio": parsed["medio"],
+        "medio_detectado": parsed["medio_detectado"],
+    }
+
+    if not parsed["rubro"]:
+        return await preguntar_rubro(update, context)
+
+    if not parsed["medio_detectado"]:
+        return await preguntar_medio(update, context)
+
+    if parsed["medio"] == "Crédito":
+        return await preguntar_tarjeta(update, context)
+
+    return await finalizar_egreso(update, context)
+
+
+# ---------------------------------------------------------------------------
+# Preguntas encadenadas cuando falta info: rubro -> medio -> (credito) tarjeta...
+# ---------------------------------------------------------------------------
+async def preguntar_rubro(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    filas = []
+    for i in range(0, len(RUBROS), 2):
+        par = RUBROS[i:i + 2]
+        filas.append([InlineKeyboardButton(r, callback_data=f"rubro:{r}") for r in par])
+    await update.effective_message.reply_text(
+        "¿Qué rubro es?", reply_markup=InlineKeyboardMarkup(filas)
+    )
+    return RUBRO_SELECT
+
+
+async def preguntar_medio(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    buttons = [[InlineKeyboardButton(m, callback_data=f"medio:{m}")] for m in MEDIOS_BOTONES]
+    await update.effective_message.reply_text(
+        "¿Medio de pago?", reply_markup=InlineKeyboardMarkup(buttons)
+    )
+    return MEDIO_SELECT
+
+
+async def preguntar_tarjeta(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    buttons = [[InlineKeyboardButton(t, callback_data=f"tarjeta:{t}")] for t in TARJETAS]
+    await update.effective_message.reply_text(
+        "¿Qué tarjeta usaste?", reply_markup=InlineKeyboardMarkup(buttons)
+    )
+    return TARJETA
+
+
+async def finalizar_egreso(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    pend = context.user_data["pendiente"]
     wb = download_excel()
     sheet_name = mes_sheet_name(datetime.now())
-    rubro = parsed["rubro"] or RUBRO_DEFAULT
     ok = registrar_fila(
-        wb, sheet_name, datetime.now(), "Egreso", rubro, parsed["monto"],
-        parsed["motivo"], parsed["medio"], nombre,
+        wb, sheet_name, datetime.now(), "Egreso", pend["rubro"], pend["monto"],
+        pend["motivo"], pend["medio"], pend["nombre"],
     )
     if not ok:
-        await update.message.reply_text(f"No encontré la hoja del mes actual ({sheet_name}).")
-        return ConversationHandler.END
-    upload_excel(wb)
-    await update.message.reply_text(
-        f"Listo ✅ Gasto de {fmt(parsed['monto'])} en {rubro} ({parsed['medio']})"
-    )
+        await update.effective_message.reply_text(f"No encontré la hoja del mes actual ({sheet_name}).")
+    else:
+        upload_excel(wb)
+        await update.effective_message.reply_text(
+            f"Listo ✅ Gasto de {fmt(pend['monto'])} en {pend['rubro']} ({pend['medio']})"
+        )
+    context.user_data.pop("pendiente", None)
     return ConversationHandler.END
+
+
+async def rubro_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    rubro = query.data.split(":", 1)[1]
+    context.user_data["pendiente"]["rubro"] = rubro
+    await query.answer()
+    await query.edit_message_text(f"Rubro: {rubro}")
+
+    pend = context.user_data["pendiente"]
+    if not pend["medio_detectado"]:
+        return await preguntar_medio(update, context)
+    if pend["medio"] == "Crédito":
+        return await preguntar_tarjeta(update, context)
+    return await finalizar_egreso(update, context)
+
+
+async def medio_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    medio = query.data.split(":", 1)[1]
+    context.user_data["pendiente"]["medio"] = medio
+    await query.answer()
+    await query.edit_message_text(f"Medio de pago: {medio}")
+
+    if medio == "Crédito":
+        return await preguntar_tarjeta(update, context)
+    return await finalizar_egreso(update, context)
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +649,8 @@ def main():
     conv_handler = ConversationHandler(
         entry_points=[MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message)],
         states={
+            RUBRO_SELECT: [CallbackQueryHandler(rubro_callback, pattern=r"^rubro:")],
+            MEDIO_SELECT: [CallbackQueryHandler(medio_callback, pattern=r"^medio:")],
             TARJETA: [CallbackQueryHandler(tarjeta_callback, pattern=r"^tarjeta:")],
             BANCO: [CallbackQueryHandler(banco_callback, pattern=r"^banco:")],
             CUOTAS: [MessageHandler(filters.TEXT & ~filters.COMMAND, cuotas_handler)],
