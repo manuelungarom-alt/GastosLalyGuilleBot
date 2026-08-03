@@ -222,13 +222,14 @@ def parse_message(text: str) -> dict | None:
     text_low = text.lower()
     text_low_sa = quitar_acentos(text_low)
 
-    m = re.search(r"\$?\s*(\d+(?:[.,]\d{3})*(?:[.,]\d{1,2})?)", text)
+    m = re.search(r"(-)?\s*\$?\s*(\d+(?:[.,]\d{3})*(?:[.,]\d{1,2})?)", text)
     if not m:
         return None
     try:
-        monto = parse_monto(m.group(1))
+        monto = parse_monto(m.group(2))
     except ValueError:
         return None
+    is_reintegro = m.group(1) == "-"
 
     is_ingreso = any(w in text_low_sa for w in INGRESO_WORDS)
     rubro = detectar_rubro(text_low_sa) if not is_ingreso else None
@@ -255,6 +256,7 @@ def parse_message(text: str) -> dict | None:
         "monto": monto,
         "rubro": rubro,
         "is_ingreso": is_ingreso,
+        "is_reintegro": is_reintegro,
         "medio": medio,
         "medio_detectado": medio_encontrado is not None,
         "motivo": motivo,
@@ -299,7 +301,7 @@ def calcular_totales_mes(wb, sheet_name):
         monto = ws.cell(row=r, column=4).value or 0
         if tipo == "Ingreso":
             ingresos += monto
-        elif tipo == "Egreso":
+        elif tipo in ("Egreso", "Reintegro"):
             egresos += monto
             if rubro in totales:
                 totales[rubro] += monto
@@ -352,7 +354,7 @@ def calcular_gasto_persona_mes(wb, sheet_name, nombre_persona: str) -> float:
         tipo = ws.cell(row=r, column=2).value
         persona = ws.cell(row=r, column=7).value
         monto = ws.cell(row=r, column=4).value or 0
-        if tipo == "Egreso" and persona == nombre_persona:
+        if tipo in ("Egreso", "Reintegro") and persona == nombre_persona:
             total += monto
         r += 1
     return total
@@ -453,12 +455,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Listo ✅ Ingreso de {fmt(parsed['monto'])} anotado")
         return ConversationHandler.END
 
-    # --- Egreso: guardamos lo que ya sabemos y preguntamos lo que falte ---
+    # --- Egreso o Reintegro: guardamos lo que sabemos y preguntamos lo que falte ---
+    tipo_mov = "Reintegro" if parsed["is_reintegro"] else "Egreso"
     context.user_data["pendiente"] = {
         "nombre": nombre,
         "monto": parsed["monto"],
         "rubro": parsed["rubro"],
         "motivo": parsed["motivo"],
+        "tipo": tipo_mov,
         "medio": parsed["medio"],
         "medio_detectado": parsed["medio_detectado"],
     }
@@ -466,13 +470,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not parsed["rubro"]:
         return await preguntar_rubro(update, context)
 
+    if tipo_mov == "Reintegro":
+        return await finalizar_movimiento(update, context)
+
     if not parsed["medio_detectado"]:
         return await preguntar_medio(update, context)
 
     if parsed["medio"] == "Crédito":
         return await preguntar_tarjeta(update, context)
 
-    return await finalizar_egreso(update, context)
+    return await finalizar_movimiento(update, context)
 
 
 # ---------------------------------------------------------------------------
@@ -505,21 +512,29 @@ async def preguntar_tarjeta(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return TARJETA
 
 
-async def finalizar_egreso(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def finalizar_movimiento(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pend = context.user_data["pendiente"]
     wb = download_excel()
     sheet_name = mes_sheet_name(datetime.now())
+    es_reintegro = pend["tipo"] == "Reintegro"
+    monto_guardar = -pend["monto"] if es_reintegro else pend["monto"]
+    medio_guardar = "" if es_reintegro else pend["medio"]
     ok = registrar_fila(
-        wb, sheet_name, datetime.now(), "Egreso", pend["rubro"], pend["monto"],
-        pend["motivo"], pend["medio"], pend["nombre"],
+        wb, sheet_name, datetime.now(), pend["tipo"], pend["rubro"], monto_guardar,
+        pend["motivo"], medio_guardar, pend["nombre"],
     )
     if not ok:
         await update.effective_message.reply_text(f"No encontré la hoja del mes actual ({sheet_name}).")
     else:
         upload_excel(wb)
-        await update.effective_message.reply_text(
-            f"Listo ✅ Gasto de {fmt(pend['monto'])} en {pend['rubro']} ({pend['medio']})"
-        )
+        if es_reintegro:
+            await update.effective_message.reply_text(
+                f"Listo ✅ Reintegro de {fmt(pend['monto'])} en {pend['rubro']} (se descuenta del rubro)"
+            )
+        else:
+            await update.effective_message.reply_text(
+                f"Listo ✅ Gasto de {fmt(pend['monto'])} en {pend['rubro']} ({pend['medio']})"
+            )
     context.user_data.pop("pendiente", None)
     return ConversationHandler.END
 
@@ -532,11 +547,13 @@ async def rubro_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text(f"Rubro: {rubro}")
 
     pend = context.user_data["pendiente"]
+    if pend["tipo"] == "Reintegro":
+        return await finalizar_movimiento(update, context)
     if not pend["medio_detectado"]:
         return await preguntar_medio(update, context)
     if pend["medio"] == "Crédito":
         return await preguntar_tarjeta(update, context)
-    return await finalizar_egreso(update, context)
+    return await finalizar_movimiento(update, context)
 
 
 async def medio_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -548,7 +565,7 @@ async def medio_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if medio == "Crédito":
         return await preguntar_tarjeta(update, context)
-    return await finalizar_egreso(update, context)
+    return await finalizar_movimiento(update, context)
 
 
 # ---------------------------------------------------------------------------
